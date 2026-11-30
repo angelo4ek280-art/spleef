@@ -105,7 +105,7 @@ public class SpleefClientAI implements ClientModInitializer {
 
         @Override
         public void render(DrawContext context, int mouseX, int mouseY, float delta) {
-            this.renderBackground(context);
+            this.renderBackground(context, mouseX, mouseY, delta);
             context.fill(0, 0, width, height, 0x50120725);
             context.drawCenteredTextWithShadow(textRenderer,
                     Text.literal("§dSPLEEF CLIENT AI"), width / 2, height / 2 - 92, 0xFFFFFFFF);
