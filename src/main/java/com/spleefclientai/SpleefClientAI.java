@@ -27,7 +27,7 @@ import net.minecraft.util.math.Vec3d;
 import org.lwjgl.glfw.GLFW;
 
 public class SpleefClientAI implements ClientModInitializer {
-    private enum DigMode { AUTO_BREAK, HIGHLIGHT }
+    private enum DigMode { HIGHLIGHT, HUD_ONLY }
 
     private static KeyBinding menuKey, hudKey, aiKey, modeKey, snowballKey;
     private static boolean hudEnabled = true;
@@ -65,11 +65,7 @@ public class SpleefClientAI implements ClientModInitializer {
             if (throwCooldown > 0) throwCooldown--;
             if (scanCooldown > 0) scanCooldown--;
             if (aiEnabled && client.player != null && client.world != null && client.interactionManager != null) {
-                if (client.isInSingleplayer()) runPracticeAi(client);
-                else {
-                    miningTarget = null;
-                    aiStatus = "Только одиночная тренировка";
-                }
+                runPracticeAi(client);
             }
         });
 
@@ -77,7 +73,7 @@ public class SpleefClientAI implements ClientModInitializer {
         WorldRenderEvents.BEFORE_DEBUG_RENDER.register(context -> {
             if (!aiEnabled || miningTarget == null) return;
             MinecraftClient client = MinecraftClient.getInstance();
-            if (client.world == null || !client.isInSingleplayer()) return;
+            if (client.world == null) return;
             MatrixStack matrices = context.matrixStack();
             if (matrices == null || context.consumers() == null) return;
             VertexConsumer lines = context.consumers().getBuffer(RenderLayer.getLines());
@@ -93,14 +89,13 @@ public class SpleefClientAI implements ClientModInitializer {
     }
 
     private static void toggleMode() {
-        digMode = digMode == DigMode.AUTO_BREAK ? DigMode.HIGHLIGHT : DigMode.AUTO_BREAK;
-        aiStatus = digMode == DigMode.AUTO_BREAK ? "Авто-копание" : "Подсветка цели";
+        digMode = digMode == DigMode.HIGHLIGHT ? DigMode.HUD_ONLY : DigMode.HIGHLIGHT;
+        aiStatus = digMode == DigMode.HIGHLIGHT ? "Подсветка цели" : "Цель в HUD";
     }
 
+    // Visual-only block scanner for multiplayer. It never mines or attacks.
     private static void runPracticeAi(MinecraftClient client) {
-        if (client.player == null || client.world == null || client.interactionManager == null) return;
-
-        // Look for the easiest breakable block directly above the player's head.
+        if (client.player == null || client.world == null) return;
         if (scanCooldown == 0) {
             BlockPos headLayer = client.player.getBlockPos().up(2);
             BlockPos best = null;
@@ -113,67 +108,16 @@ public class SpleefClientAI implements ClientModInitializer {
                         if (state.isAir()) continue;
                         float hardness = state.getHardness(client.world, candidate);
                         if (hardness < 0.0f) continue;
-                        double distancePenalty = Math.sqrt(dx * dx + dz * dz + dy * dy) * 0.10;
-                        double score = hardness + distancePenalty;
-                        if (score < bestScore) {
-                            bestScore = score;
-                            best = candidate;
-                        }
+                        double score = hardness + Math.sqrt(dx * dx + dz * dz + dy * dy) * 0.10;
+                        if (score < bestScore) { bestScore = score; best = candidate; }
                     }
                 }
             }
             miningTarget = best == null ? null : best.toImmutable();
             scanCooldown = 4;
         }
-
-        if (miningTarget == null) {
-            aiStatus = "Над игроком нет блока";
-        } else if (digMode == DigMode.AUTO_BREAK) {
-            client.interactionManager.attackBlock(miningTarget, Direction.DOWN);
-            client.interactionManager.updateBlockBreakingProgress(miningTarget, Direction.DOWN);
-            aiStatus = "Автоматически ломает";
-        } else {
-            aiStatus = "Блок подсвечен — ломай сам";
-        }
-
-        if (snowballsEnabled && throwCooldown == 0) {
-            PlayerEntity target = null;
-            double bestDistance = 16.0 * 16.0;
-            for (PlayerEntity candidate : client.world.getPlayers()) {
-                if (candidate == client.player || candidate.isRemoved() || candidate.isSpectator()) continue;
-                double distance = client.player.squaredDistanceTo(candidate);
-                if (distance < bestDistance) {
-                    bestDistance = distance;
-                    target = candidate;
-                }
-            }
-            targetName = target == null ? "нет" : target.getGameProfile().getName();
-            targetDistance = target == null ? -1 : Math.sqrt(bestDistance);
-
-            if (target != null) {
-                int slot = -1;
-                for (int i = 0; i < 9; i++) {
-                    if (client.player.getInventory().getStack(i).isOf(Items.SNOWBALL)) { slot = i; break; }
-                }
-                if (slot >= 0) {
-                    float oldYaw = client.player.getYaw(), oldPitch = client.player.getPitch();
-                    int oldSlot = client.player.getInventory().selectedSlot;
-                    Vec3d delta = target.getEyePos().subtract(client.player.getEyePos());
-                    double horizontal = Math.sqrt(delta.x * delta.x + delta.z * delta.z);
-                    float yaw = (float) (MathHelper.atan2(delta.z, delta.x) * 180.0 / Math.PI) - 90.0F;
-                    float pitch = (float) -(MathHelper.atan2(delta.y, horizontal) * 180.0 / Math.PI);
-                    client.player.getInventory().selectedSlot = slot;
-                    client.player.setYaw(yaw);
-                    client.player.setPitch(pitch);
-                    client.interactionManager.interactItem(client.player, Hand.MAIN_HAND);
-                    client.player.swingHand(Hand.MAIN_HAND);
-                    client.player.getInventory().selectedSlot = oldSlot;
-                    client.player.setYaw(oldYaw);
-                    client.player.setPitch(oldPitch);
-                    throwCooldown = 20;
-                }
-            }
-        }
+        aiStatus = miningTarget == null ? "Над игроком нет подходящего блока"
+                : (digMode == DigMode.HIGHLIGHT ? "Цель подсвечена — ломай вручную" : "Цель указана в HUD — ломай вручную");
     }
 
     private static void renderHud(DrawContext draw) {
@@ -183,13 +127,13 @@ public class SpleefClientAI implements ClientModInitializer {
         draw.fill(x - 4, y - 4, x + 250, y + 130, 0xC0181028);
         draw.drawTextWithShadow(client.textRenderer, Text.literal("§dSPLEEF CLIENT  §7AI PANEL"), x, y, 0xFFFFFFFF);
         draw.drawTextWithShadow(client.textRenderer, Text.literal("AI Player: " + (aiEnabled ? "§aON" : "§cOFF")), x, y + 14, 0xFFFFFFFF);
-        draw.drawTextWithShadow(client.textRenderer, Text.literal("Режим: " + (digMode == DigMode.AUTO_BREAK ? "§cАВТО-ЛОМАНИЕ" : "§bПОДСВЕТКА")), x, y + 28, 0xFFFFFFFF);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("Режим: " + (digMode == DigMode.HIGHLIGHT ? "§bПОДСВЕТКА" : "§eHUD-ЦЕЛЬ")), x, y + 28, 0xFFFFFFFF);
         draw.drawTextWithShadow(client.textRenderer, Text.literal("Статус: " + aiStatus), x, y + 42, 0xFFFFFFFF);
         draw.drawTextWithShadow(client.textRenderer, Text.literal("Блок: " + (miningTarget == null ? "—" : miningTarget.getX() + " " + miningTarget.getY() + " " + miningTarget.getZ())), x, y + 56, 0xFFFFFFFF);
-        draw.drawTextWithShadow(client.textRenderer, Text.literal("Снежки: " + (snowballsEnabled ? "§aON" : "§cOFF") + "  Цель: " + targetName), x, y + 70, 0xFFFFFFFF);
-        draw.drawTextWithShadow(client.textRenderer, Text.literal("Дистанция: " + (targetDistance < 0 ? "—" : String.format("%.1f", targetDistance)) + "  FPS: " + MinecraftClient.getInstance().getCurrentFps()), x, y + 84, 0xFFFFFFFF);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("Снежки: вручную  |  Мультиплеер"), x, y + 70, 0xFFFFFFFF);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("FPS: " + MinecraftClient.getInstance().getCurrentFps()), x, y + 84, 0xFFFFFFFF);
         draw.drawTextWithShadow(client.textRenderer, Text.literal("XYZ: " + client.player.getBlockPos().getX() + " " + client.player.getBlockPos().getY() + " " + client.player.getBlockPos().getZ()), x, y + 98, 0xFFFFFFFF);
-        draw.drawTextWithShadow(client.textRenderer, Text.literal("K AI | M режим | J снежки | H HUD | ALT меню"), x, y + 114, 0xFFDDCCFF);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("K сканер | M режим | H HUD | ALT меню"), x, y + 114, 0xFFDDCCFF);
     }
 
     private static class MainScreen extends Screen {
@@ -213,7 +157,7 @@ public class SpleefClientAI implements ClientModInitializer {
             context.drawCenteredTextWithShadow(textRenderer, Text.literal("§dSPLEEF CLIENT"),
                     width / 2, height / 2 - 118, 0xFFFFFFFF);
             context.drawCenteredTextWithShadow(textRenderer,
-                    Text.literal("AI Player и автоматические функции доступны в одиночной тренировке"),
+                    Text.literal("Мультиплеер: сканирование и визуальная подсветка"),
                     width / 2, height / 2 + 72, 0xFFDDCCFF);
             super.render(context, mouseX, mouseY, delta);
         }
