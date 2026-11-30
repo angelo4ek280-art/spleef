@@ -66,15 +66,17 @@ public class SpleefClientAI implements ClientModInitializer {
 
             if (scanCooldown > 0) scanCooldown--;
             if (client.player == null || client.world == null || client.currentScreen != null) {
-                stopMining(client);
+                target = null;
                 return;
             }
             if ((aiPlayerEnabled || highlightEnabled) && scanCooldown == 0) {
                 scanCooldown = 2;
                 findVisibleOpponentTarget(client);
             }
-            if (aiPlayerEnabled) mineTarget(client);
-            else stopMining(client);
+            if (!aiPlayerEnabled && !highlightEnabled) {
+                target = null;
+                aiStatus = "Помощник выключен";
+            }
         });
 
         HudRenderCallback.EVENT.register((draw, tickDelta) -> renderHud(draw));
@@ -87,8 +89,8 @@ public class SpleefClientAI implements ClientModInitializer {
             matrices.push();
             matrices.translate(-camera.x, -camera.y, -camera.z);
             VertexConsumer lines = context.consumers().getBuffer(RenderLayer.getLines());
-            WorldRenderer.drawBox(matrices, lines, new Box(target).expand(0.003),
-                    0.10f, 0.95f, 1.0f, 1.0f);
+            WorldRenderer.drawBox(matrices, lines, new Box(target).expand(0.006),
+                    0.05f, 1.0f, 0.12f, 1.0f);
             matrices.pop();
         });
     }
@@ -101,19 +103,11 @@ public class SpleefClientAI implements ClientModInitializer {
     private static void setAIPlayer(boolean enabled, MinecraftClient client) {
         aiPlayerEnabled = enabled;
         if (!enabled) {
-            stopMining(client);
-            aiStatus = "AI Player выключен";
+            aiStatus = highlightEnabled ? "Подсветка работает" : "AI Player выключен";
         } else {
             scanCooldown = 0;
-            aiStatus = "Ищу соперника в поле зрения";
+            aiStatus = "Анализирую видимую арену";
         }
-    }
-
-    private static void stopMining(MinecraftClient client) {
-        if (breakingTarget != null && client.interactionManager != null) {
-            client.interactionManager.cancelBlockBreaking();
-        }
-        breakingTarget = null;
     }
 
     // Only evaluates opponents and blocks that are in the player's visible field of view.
@@ -149,7 +143,7 @@ public class SpleefClientAI implements ClientModInitializer {
             if (hardness < 0.0f) continue;
 
             Vec3d blockCenter = Vec3d.ofCenter(underFeet);
-            if (self.squaredDistanceTo(blockCenter) > 25.0) continue;
+            if (self.squaredDistanceTo(blockCenter) > (double) scanRadius * scanRadius) continue;
             BlockHitResult sight = client.world.raycast(new RaycastContext(
                     eye, blockCenter, RaycastContext.ShapeType.OUTLINE,
                     RaycastContext.FluidHandling.NONE, self));
@@ -185,25 +179,6 @@ public class SpleefClientAI implements ClientModInitializer {
             targetDistance = bestDistance;
             aiStatus = aiPlayerEnabled ? "Цель выбрана" : "Блок для подсветки";
         }
-    }
-
-    private static void mineTarget(MinecraftClient client) {
-        if (target == null || client.interactionManager == null || client.player == null) {
-            stopMining(client);
-            return;
-        }
-        if (client.world.getBlockState(target).isAir()) {
-            stopMining(client);
-            scanCooldown = 0;
-            return;
-        }
-        if (!target.equals(breakingTarget)) {
-            stopMining(client);
-            breakingTarget = target.toImmutable();
-            client.interactionManager.attackBlock(breakingTarget, Direction.UP);
-        }
-        client.interactionManager.updateBlockBreakingProgress(breakingTarget, Direction.UP);
-        aiStatus = "Ломаю блок под " + compact(targetPlayer, 12);
     }
 
     private static void cycleProfile() {
@@ -269,7 +244,7 @@ public class SpleefClientAI implements ClientModInitializer {
             context.drawCenteredTextWithShadow(textRenderer, Text.literal("§dSPLEEF CLIENT AI"),
                     width / 2, height / 2 - 126, 0xFFFFFFFF);
             context.drawCenteredTextWithShadow(textRenderer,
-                    Text.literal("AI Player ломает блок под видимым соперником"),
+                    Text.literal("AI анализирует видимую арену и подсказывает блоки"),
                     width / 2, height / 2 + 82, 0xFFDDCCFF);
             context.drawCenteredTextWithShadow(textRenderer,
                     Text.literal("Подсветка работает отдельно и ничего не ломает"),
