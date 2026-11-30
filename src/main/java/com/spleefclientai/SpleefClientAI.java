@@ -26,6 +26,9 @@ import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
 import org.lwjgl.glfw.GLFW;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public class SpleefClientAI implements ClientModInitializer {
     private enum ScanProfile { BALANCED, CLOSEST, CROSSHAIR }
 
@@ -39,6 +42,7 @@ public class SpleefClientAI implements ClientModInitializer {
     private static int scanCooldown = 0;
     private static int scannedPlayers = 0;
     private static BlockPos target = null;
+    private static final List<BlockPos> suggestedTargets = new ArrayList<>();
     private static BlockPos breakingTarget = null;
     private static float targetHardness = 0;
     private static double targetDistance = 0;
@@ -67,6 +71,7 @@ public class SpleefClientAI implements ClientModInitializer {
             if (scanCooldown > 0) scanCooldown--;
             if (client.player == null || client.world == null || client.currentScreen != null) {
                 target = null;
+                suggestedTargets.clear();
                 return;
             }
             if ((aiPlayerEnabled || highlightEnabled) && scanCooldown == 0) {
@@ -75,6 +80,7 @@ public class SpleefClientAI implements ClientModInitializer {
             }
             if (!aiPlayerEnabled && !highlightEnabled) {
                 target = null;
+                suggestedTargets.clear();
                 aiStatus = "Помощник выключен";
             }
         });
@@ -82,15 +88,24 @@ public class SpleefClientAI implements ClientModInitializer {
         HudRenderCallback.EVENT.register((draw, tickDelta) -> renderHud(draw));
 
         WorldRenderEvents.AFTER_ENTITIES.register(context -> {
-            if (!highlightEnabled || target == null || context.matrixStack() == null
+            if (!highlightEnabled || suggestedTargets.isEmpty() || context.matrixStack() == null
                     || context.consumers() == null || context.camera() == null) return;
             MatrixStack matrices = context.matrixStack();
             Vec3d camera = context.camera().getPos();
             matrices.push();
             matrices.translate(-camera.x, -camera.y, -camera.z);
-            VertexConsumer lines = context.consumers().getBuffer(RenderLayer.getLines());
-            WorldRenderer.drawBox(matrices, lines, new Box(target).expand(0.006),
-                    0.05f, 1.0f, 0.12f, 1.0f);
+
+            for (BlockPos pos : suggestedTargets) {
+                Box glow = new Box(pos).expand(0.002);
+                VertexConsumer fill = context.consumers().getBuffer(RenderLayer.getDebugFilledBox());
+                WorldRenderer.renderFilledBox(matrices, fill,
+                        glow.minX, glow.minY, glow.minZ, glow.maxX, glow.maxY, glow.maxZ,
+                        0.12f, 1.0f, 0.18f, 0.38f);
+
+                VertexConsumer lines = context.consumers().getBuffer(RenderLayer.getLines());
+                WorldRenderer.drawBox(matrices, lines, glow.expand(0.004),
+                        0.04f, 1.0f, 0.08f, 1.0f);
+            }
             matrices.pop();
         });
     }
@@ -123,6 +138,7 @@ public class SpleefClientAI implements ClientModInitializer {
         String bestBlockName = "—";
         String bestPlayerName = "—";
         scannedPlayers = 0;
+        suggestedTargets.clear();
 
         for (PlayerEntity enemy : client.world.getPlayers()) {
             if (enemy == self || enemy.isRemoved() || !self.canSee(enemy)) continue;
@@ -148,6 +164,9 @@ public class SpleefClientAI implements ClientModInitializer {
                     eye, blockCenter, RaycastContext.ShapeType.OUTLINE,
                     RaycastContext.FluidHandling.NONE, self));
             if (!sight.getBlockPos().equals(underFeet)) continue;
+
+            BlockPos suggestion = underFeet.toImmutable();
+            if (!suggestedTargets.contains(suggestion)) suggestedTargets.add(suggestion);
 
             double anglePenalty = 1.0 - alignment;
             double score = switch (profile) {
@@ -210,7 +229,7 @@ public class SpleefClientAI implements ClientModInitializer {
         draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Соперник: §f" + compact(targetPlayer, 20)), x + 5, y + 17, 0xFFFFFFFF);
         draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Блок: §f" + compact(targetName, 22)), x + 5, y + 29, 0xFFFFFFFF);
         draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Статус: §b" + compact(aiStatus, 25)), x + 5, y + 41, 0xFFFFFFFF);
-        draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Подсветка: " + (highlightEnabled ? "§aON" : "§cOFF") + " §8| §7Видно игроков: §f" + scannedPlayers), x + 5, y + 53, 0xFFFFFFFF);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Подсветка: " + (highlightEnabled ? "§aON" : "§cOFF") + " §8| §7Целей: §f" + suggestedTargets.size()), x + 5, y + 53, 0xFFFFFFFF);
         if (showInfo) {
             draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Дистанция: §f" + String.format(java.util.Locale.ROOT, "%.1fм", targetDistance)
                     + " §8• §7Прочность: §f" + String.format(java.util.Locale.ROOT, "%.1f", targetHardness)), x + 5, y + 65, 0xFFFFFFFF);
@@ -222,7 +241,7 @@ public class SpleefClientAI implements ClientModInitializer {
         protected MainScreen() { super(Text.literal("SPLEEF CLIENT AI")); }
         @Override protected void init() {
             int c = width / 2, top = height / 2 - 100;
-            addDrawableChild(ButtonWidget.builder(Text.literal("AI Player: " + (aiPlayerEnabled ? "ON" : "OFF")),
+            addDrawableChild(ButtonWidget.builder(Text.literal("AI анализ: " + (aiPlayerEnabled ? "ON" : "OFF")),
                     b -> { setAIPlayer(!aiPlayerEnabled, MinecraftClient.getInstance()); clearAndInit(); })
                     .dimensions(c - 125, top, 250, 20).build());
             addDrawableChild(ButtonWidget.builder(Text.literal("Подсветка: " + (highlightEnabled ? "ON" : "OFF")),
@@ -247,7 +266,7 @@ public class SpleefClientAI implements ClientModInitializer {
                     Text.literal("AI анализирует видимую арену и подсказывает блоки"),
                     width / 2, height / 2 + 82, 0xFFDDCCFF);
             context.drawCenteredTextWithShadow(textRenderer,
-                    Text.literal("Подсветка работает отдельно и ничего не ломает"),
+                    Text.literal("Подсветка заливает цели зелёным; действия выполняешь сам"),
                     width / 2, height / 2 + 94, 0xFFDDCCFF);
             super.render(context, mouseX, mouseY, delta);
         }
