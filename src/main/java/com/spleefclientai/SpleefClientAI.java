@@ -15,69 +15,80 @@ import net.minecraft.client.render.VertexConsumer;
 import net.minecraft.client.render.WorldRenderer;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.client.util.math.MatrixStack;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
 import org.lwjgl.glfw.GLFW;
 
 public class SpleefClientAI implements ClientModInitializer {
-    private enum DigMode { HIGHLIGHT, HUD_ONLY }
-    private enum ScanProfile { BALANCED, EASIEST, CROSSHAIR }
+    private enum ScanProfile { BALANCED, CLOSEST, CROSSHAIR }
 
-    private static KeyBinding menuKey, hudKey, aiKey, modeKey, profileKey;
+    private static KeyBinding menuKey, hudKey, aiKey, highlightKey, profileKey;
     private static boolean hudEnabled = true;
-    private static boolean aiEnabled = true;
+    private static boolean aiPlayerEnabled = false;
+    private static boolean highlightEnabled = true;
     private static boolean showInfo = false;
-    private static DigMode digMode = DigMode.HIGHLIGHT;
     private static ScanProfile profile = ScanProfile.BALANCED;
-    private static int scanRadius = 3;
-    private static int scanHeight = 4;
+    private static int scanRadius = 12;
     private static int scanCooldown = 0;
-    private static int scannedBlocks = 0;
-    private static BlockPos miningTarget = null;
+    private static int scannedPlayers = 0;
+    private static BlockPos target = null;
+    private static BlockPos breakingTarget = null;
     private static float targetHardness = 0;
     private static double targetDistance = 0;
     private static String targetName = "—";
-    private static String aiStatus = "Запуск сканера";
+    private static String aiStatus = "Ожидание";
+    private static String targetPlayer = "—";
 
     @Override
     public void onInitializeClient() {
         menuKey = key("key.spleefclientai.menu", GLFW.GLFW_KEY_LEFT_ALT);
         hudKey = key("key.spleefclientai.hud", GLFW.GLFW_KEY_H);
         aiKey = key("key.spleefclientai.ai", GLFW.GLFW_KEY_K);
-        modeKey = key("key.spleefclientai.mode", GLFW.GLFW_KEY_M);
+        highlightKey = key("key.spleefclientai.highlight", GLFW.GLFW_KEY_J);
         profileKey = key("key.spleefclientai.profile", GLFW.GLFW_KEY_P);
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             while (menuKey.wasPressed()) if (client.currentScreen == null) client.setScreen(new MainScreen());
             while (hudKey.wasPressed()) hudEnabled = !hudEnabled;
-            while (aiKey.wasPressed()) {
-                aiEnabled = !aiEnabled;
-                if (!aiEnabled) clearTarget("Выключен");
-                else { scanCooldown = 0; aiStatus = "Сканирование"; }
+            while (aiKey.wasPressed()) setAIPlayer(!aiPlayerEnabled, client);
+            while (highlightKey.wasPressed()) {
+                highlightEnabled = !highlightEnabled;
+                aiStatus = highlightEnabled ? "Подсветка включена" : "Подсветка выключена";
             }
-            while (modeKey.wasPressed()) toggleMode();
             while (profileKey.wasPressed()) cycleProfile();
 
             if (scanCooldown > 0) scanCooldown--;
-            if (aiEnabled && client.player != null && client.world != null && client.currentScreen == null) scan(client);
+            if (client.player == null || client.world == null || client.currentScreen != null) {
+                stopMining(client);
+                return;
+            }
+            if ((aiPlayerEnabled || highlightEnabled) && scanCooldown == 0) {
+                scanCooldown = 2;
+                findVisibleOpponentTarget(client);
+            }
+            if (aiPlayerEnabled) mineTarget(client);
+            else stopMining(client);
         });
 
         HudRenderCallback.EVENT.register((draw, tickDelta) -> renderHud(draw));
 
-        // Draw in world space relative to the active camera. The old renderer used
-        // absolute world coordinates, so the outline could be far outside the view.
         WorldRenderEvents.AFTER_ENTITIES.register(context -> {
-            if (!aiEnabled || digMode != DigMode.HIGHLIGHT || miningTarget == null) return;
-            if (context.matrixStack() == null || context.consumers() == null || context.camera() == null) return;
+            if (!highlightEnabled || target == null || context.matrixStack() == null
+                    || context.consumers() == null || context.camera() == null) return;
             MatrixStack matrices = context.matrixStack();
             Vec3d camera = context.camera().getPos();
             matrices.push();
             matrices.translate(-camera.x, -camera.y, -camera.z);
             VertexConsumer lines = context.consumers().getBuffer(RenderLayer.getLines());
-            WorldRenderer.drawBox(matrices, lines, new Box(miningTarget).expand(0.002),
-                    0.15f, 0.95f, 1.0f, 1.0f);
+            WorldRenderer.drawBox(matrices, lines, new Box(target).expand(0.003),
+                    0.10f, 0.95f, 1.0f, 1.0f);
             matrices.pop();
         });
     }
@@ -87,88 +98,125 @@ public class SpleefClientAI implements ClientModInitializer {
                 translation, InputUtil.Type.KEYSYM, code, "category.spleefclientai"));
     }
 
-    private static void clearTarget(String status) {
-        miningTarget = null;
-        targetName = "—";
-        targetHardness = 0;
-        targetDistance = 0;
-        aiStatus = status;
+    private static void setAIPlayer(boolean enabled, MinecraftClient client) {
+        aiPlayerEnabled = enabled;
+        if (!enabled) {
+            stopMining(client);
+            aiStatus = "AI Player выключен";
+        } else {
+            scanCooldown = 0;
+            aiStatus = "Ищу соперника в поле зрения";
+        }
     }
 
-    private static void toggleMode() {
-        digMode = digMode == DigMode.HIGHLIGHT ? DigMode.HUD_ONLY : DigMode.HIGHLIGHT;
-        aiStatus = digMode == DigMode.HIGHLIGHT ? "Подсветка цели" : "Цель в HUD";
+    private static void stopMining(MinecraftClient client) {
+        if (breakingTarget != null && client.interactionManager != null) {
+            client.interactionManager.cancelBlockBreaking();
+        }
+        breakingTarget = null;
+    }
+
+    // Only evaluates opponents and blocks that are in the player's visible field of view.
+    // It does not read hidden chunks, entities behind walls, or server-side information.
+    private static void findVisibleOpponentTarget(MinecraftClient client) {
+        PlayerEntity self = client.player;
+        Vec3d eye = self.getCameraPosVec(1.0f);
+        Vec3d look = self.getRotationVec(1.0f).normalize();
+        BlockPos best = null;
+        double bestScore = Double.MAX_VALUE;
+        double bestDistance = 0;
+        float bestHardness = 0;
+        String bestBlockName = "—";
+        String bestPlayerName = "—";
+        scannedPlayers = 0;
+
+        for (PlayerEntity enemy : client.world.getPlayers()) {
+            if (enemy == self || enemy.isRemoved() || !self.canSee(enemy)) continue;
+            Vec3d enemyCenter = enemy.getPos().add(0, enemy.getHeight() * 0.5, 0);
+            Vec3d toEnemy = enemyCenter.subtract(eye);
+            double distance = toEnemy.length();
+            if (distance > scanRadius || distance < 0.1) continue;
+            double alignment = look.dotProduct(toEnemy.normalize());
+            if (alignment < 0.30) continue;
+            scannedPlayers++;
+
+            // In Spleef, the support block directly beneath the opponent is the
+            // useful target. Never target the opponent entity itself.
+            BlockPos underFeet = enemy.getBlockPos().down();
+            var state = client.world.getBlockState(underFeet);
+            if (state.isAir() || !state.getFluidState().isEmpty()) continue;
+            float hardness = state.getHardness(client.world, underFeet);
+            if (hardness < 0.0f) continue;
+
+            Vec3d blockCenter = Vec3d.ofCenter(underFeet);
+            if (self.squaredDistanceTo(blockCenter) > 25.0) continue;
+            BlockHitResult sight = client.world.raycast(new RaycastContext(
+                    eye, blockCenter, RaycastContext.ShapeType.OUTLINE,
+                    RaycastContext.FluidHandling.NONE, self));
+            if (!sight.getBlockPos().equals(underFeet)) continue;
+
+            double anglePenalty = 1.0 - alignment;
+            double score = switch (profile) {
+                case BALANCED -> distance * 0.65 + anglePenalty * 4.0 + hardness * 0.12;
+                case CLOSEST -> distance + hardness * 0.08;
+                case CROSSHAIR -> anglePenalty * 10.0 + distance * 0.2 + hardness * 0.1;
+            };
+            if (score < bestScore) {
+                bestScore = score;
+                best = underFeet.toImmutable();
+                bestDistance = distance;
+                bestHardness = hardness;
+                bestBlockName = state.getBlock().getName().getString();
+                bestPlayerName = enemy.getName().getString();
+            }
+        }
+
+        target = best;
+        if (best == null) {
+            targetName = "—";
+            targetPlayer = "—";
+            targetHardness = 0;
+            targetDistance = 0;
+            aiStatus = "Нет видимой цели";
+        } else {
+            targetName = bestBlockName;
+            targetPlayer = bestPlayerName;
+            targetHardness = bestHardness;
+            targetDistance = bestDistance;
+            aiStatus = aiPlayerEnabled ? "Цель выбрана" : "Блок для подсветки";
+        }
+    }
+
+    private static void mineTarget(MinecraftClient client) {
+        if (target == null || client.interactionManager == null || client.player == null) {
+            stopMining(client);
+            return;
+        }
+        if (client.world.getBlockState(target).isAir()) {
+            stopMining(client);
+            scanCooldown = 0;
+            return;
+        }
+        if (!target.equals(breakingTarget)) {
+            stopMining(client);
+            breakingTarget = target.toImmutable();
+            client.interactionManager.attackBlock(breakingTarget, Direction.UP);
+        }
+        client.interactionManager.updateBlockBreakingProgress(breakingTarget, Direction.UP);
+        aiStatus = "Ломаю блок под " + compact(targetPlayer, 12);
     }
 
     private static void cycleProfile() {
         profile = ScanProfile.values()[(profile.ordinal() + 1) % ScanProfile.values().length];
         scanCooldown = 0;
-        aiStatus = "Профиль: " + profileName();
     }
 
     private static String profileName() {
         return switch (profile) {
             case BALANCED -> "Баланс";
-            case EASIEST -> "Лёгкие";
-            case CROSSHAIR -> "По взгляду";
+            case CLOSEST -> "Ближайший";
+            case CROSSHAIR -> "По прицелу";
         };
-    }
-
-    // Visual-only multiplayer helper. It never mines, attacks or uses items.
-    private static void scan(MinecraftClient client) {
-        if (scanCooldown > 0) return;
-        scanCooldown = 3;
-        var player = client.player;
-        BlockPos origin = player.getBlockPos().up(1);
-        Vec3d look = player.getRotationVec(1.0f).normalize();
-        Vec3d eye = player.getCameraPosVec(1.0f);
-        BlockPos best = null;
-        double bestScore = Double.MAX_VALUE;
-        float bestHardness = 0;
-        double bestDistance = 0;
-        String bestName = "—";
-        scannedBlocks = 0;
-
-        for (int dy = 0; dy < scanHeight; dy++) {
-            for (int dx = -scanRadius; dx <= scanRadius; dx++) {
-                for (int dz = -scanRadius; dz <= scanRadius; dz++) {
-                    BlockPos pos = origin.add(dx, dy, dz);
-                    var state = client.world.getBlockState(pos);
-                    if (state.isAir() || !state.getFluidState().isEmpty()) continue;
-                    scannedBlocks++;
-                    float hardness = state.getHardness(client.world, pos);
-                    if (hardness < 0.0f) continue;
-
-                    Vec3d center = Vec3d.ofCenter(pos);
-                    double distance = eye.distanceTo(center);
-                    double alignment = look.dotProduct(center.subtract(eye).normalize());
-                    double aimPenalty = 1.0 - Math.max(-1.0, Math.min(1.0, alignment));
-                    double distancePenalty = distance * 0.10;
-                    double score = switch (profile) {
-                        case BALANCED -> hardness * 1.5 + distancePenalty + aimPenalty * 0.45;
-                        case EASIEST -> hardness * 2.5 + distancePenalty * 0.2;
-                        case CROSSHAIR -> aimPenalty * 2.5 + distancePenalty + hardness * 0.12;
-                    };
-                    if (score < bestScore) {
-                        bestScore = score;
-                        best = pos.toImmutable();
-                        bestHardness = hardness;
-                        bestDistance = distance;
-                        bestName = state.getBlock().getName().getString();
-                    }
-                }
-            }
-        }
-
-        if (best == null) {
-            clearTarget("Блоки не найдены");
-        } else {
-            miningTarget = best;
-            targetHardness = bestHardness;
-            targetDistance = bestDistance;
-            targetName = bestName;
-            aiStatus = "Цель найдена";
-        }
     }
 
     private static String compact(String value, int max) {
@@ -179,51 +227,53 @@ public class SpleefClientAI implements ClientModInitializer {
     private static void renderHud(DrawContext draw) {
         MinecraftClient client = MinecraftClient.getInstance();
         if (!hudEnabled || client.player == null) return;
-
-        int x = 7, y = 7, w = 190;
-        int h = showInfo ? 73 : 60;
-        draw.fill(x, y, x + w, y + h, 0xC9101020);
+        int x = 7, y = 7, w = 210;
+        int h = showInfo ? 86 : 72;
+        draw.fill(x, y, x + w, y + h, 0xD0101020);
         draw.fill(x, y, x + w, y + 2, 0xFFB65CFF);
-        draw.drawTextWithShadow(client.textRenderer, Text.literal("§dSPLEEF AI §8• §f" + (aiEnabled ? "§aON" : "§cOFF")), x + 5, y + 5, 0xFFFFFFFF);
-        draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Цель: §f" + compact(targetName, 22)), x + 5, y + 17, 0xFFFFFFFF);
-        draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Статус: §b" + compact(aiStatus, 24)), x + 5, y + 29, 0xFFFFFFFF);
-        draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Скан: §f" + scannedBlocks + " §8| §7Радиус: §f" + scanRadius + " §8| §7" + (digMode == DigMode.HIGHLIGHT ? "Подсветка" : "HUD")), x + 5, y + 41, 0xFFFFFFFF);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("§dSPLEEF AI §8• §f" + (aiPlayerEnabled ? "§aAI ON" : "§cAI OFF")), x + 5, y + 5, 0xFFFFFFFF);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Соперник: §f" + compact(targetPlayer, 20)), x + 5, y + 17, 0xFFFFFFFF);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Блок: §f" + compact(targetName, 22)), x + 5, y + 29, 0xFFFFFFFF);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Статус: §b" + compact(aiStatus, 25)), x + 5, y + 41, 0xFFFFFFFF);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Подсветка: " + (highlightEnabled ? "§aON" : "§cOFF") + " §8| §7Видно игроков: §f" + scannedPlayers), x + 5, y + 53, 0xFFFFFFFF);
         if (showInfo) {
-            draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Прочность: §f" + (miningTarget == null ? "—" : String.format(java.util.Locale.ROOT, "%.1f", targetHardness)) + " §8• §7" + (miningTarget == null ? "—" : String.format(java.util.Locale.ROOT, "%.1fм", targetDistance))), x + 5, y + 53, 0xFFFFFFFF);
+            draw.drawTextWithShadow(client.textRenderer, Text.literal("§7Дистанция: §f" + String.format(java.util.Locale.ROOT, "%.1fм", targetDistance)
+                    + " §8• §7Прочность: §f" + String.format(java.util.Locale.ROOT, "%.1f", targetHardness)), x + 5, y + 65, 0xFFFFFFFF);
         }
-        draw.drawTextWithShadow(client.textRenderer, Text.literal("§8K AI  M режим  P профиль  H HUD  ALT меню"), x + 5, y + h - 12, 0xFFBBAACD);
+        draw.drawTextWithShadow(client.textRenderer, Text.literal("§8K AI  J подсветка  P профиль  H HUD  ALT меню"), x + 5, y + h - 12, 0xFFBBAACD);
     }
 
     private static class MainScreen extends Screen {
         protected MainScreen() { super(Text.literal("SPLEEF CLIENT AI")); }
         @Override protected void init() {
-            int c = width / 2, top = height / 2 - 105;
-            addDrawableChild(ButtonWidget.builder(Text.literal("AI Player: " + (aiEnabled ? "ON" : "OFF")),
-                    b -> { aiEnabled = !aiEnabled; if (!aiEnabled) clearTarget("Выключен"); else scanCooldown = 0; clearAndInit(); })
-                    .dimensions(c - 120, top, 240, 20).build());
-            addDrawableChild(ButtonWidget.builder(Text.literal("Режим: " + (digMode == DigMode.HIGHLIGHT ? "Подсветка" : "Только HUD")),
-                    b -> { toggleMode(); clearAndInit(); }).dimensions(c - 120, top + 24, 240, 20).build());
+            int c = width / 2, top = height / 2 - 100;
+            addDrawableChild(ButtonWidget.builder(Text.literal("AI Player: " + (aiPlayerEnabled ? "ON" : "OFF")),
+                    b -> { setAIPlayer(!aiPlayerEnabled, MinecraftClient.getInstance()); clearAndInit(); })
+                    .dimensions(c - 125, top, 250, 20).build());
+            addDrawableChild(ButtonWidget.builder(Text.literal("Подсветка: " + (highlightEnabled ? "ON" : "OFF")),
+                    b -> { highlightEnabled = !highlightEnabled; clearAndInit(); })
+                    .dimensions(c - 125, top + 24, 250, 20).build());
             addDrawableChild(ButtonWidget.builder(Text.literal("Профиль: " + profileName()),
-                    b -> { cycleProfile(); clearAndInit(); }).dimensions(c - 120, top + 48, 240, 20).build());
-            addDrawableChild(ButtonWidget.builder(Text.literal("Радиус сканирования: " + scanRadius),
-                    b -> { scanRadius = scanRadius >= 5 ? 1 : scanRadius + 1; scanCooldown = 0; clearAndInit(); })
-                    .dimensions(c - 120, top + 72, 240, 20).build());
-            addDrawableChild(ButtonWidget.builder(Text.literal("Высота сканирования: " + scanHeight),
-                    b -> { scanHeight = scanHeight >= 6 ? 2 : scanHeight + 1; scanCooldown = 0; clearAndInit(); })
-                    .dimensions(c - 120, top + 96, 240, 20).build());
+                    b -> { cycleProfile(); clearAndInit(); }).dimensions(c - 125, top + 48, 250, 20).build());
+            addDrawableChild(ButtonWidget.builder(Text.literal("Радиус видимости: " + scanRadius + " блоков"),
+                    b -> { scanRadius = scanRadius >= 20 ? 6 : scanRadius + 2; scanCooldown = 0; clearAndInit(); })
+                    .dimensions(c - 125, top + 72, 250, 20).build());
             addDrawableChild(ButtonWidget.builder(Text.literal("Подробный HUD: " + (showInfo ? "ON" : "OFF")),
-                    b -> { showInfo = !showInfo; clearAndInit(); }).dimensions(c - 120, top + 120, 240, 20).build());
+                    b -> { showInfo = !showInfo; clearAndInit(); }).dimensions(c - 125, top + 96, 250, 20).build());
             addDrawableChild(ButtonWidget.builder(Text.literal("Закрыть"),
-                    b -> close()).dimensions(c - 120, top + 148, 240, 20).build());
+                    b -> close()).dimensions(c - 125, top + 124, 250, 20).build());
         }
         @Override public void render(DrawContext context, int mouseX, int mouseY, float delta) {
             renderBackground(context, mouseX, mouseY, delta);
             context.fill(0, 0, width, height, 0x80120725);
             context.drawCenteredTextWithShadow(textRenderer, Text.literal("§dSPLEEF CLIENT AI"),
-                    width / 2, height / 2 - 132, 0xFFFFFFFF);
+                    width / 2, height / 2 - 126, 0xFFFFFFFF);
             context.drawCenteredTextWithShadow(textRenderer,
-                    Text.literal("Поиск и подсветка блоков • добыча вручную"),
-                    width / 2, height / 2 + 96, 0xFFDDCCFF);
+                    Text.literal("AI Player ломает блок под видимым соперником"),
+                    width / 2, height / 2 + 82, 0xFFDDCCFF);
+            context.drawCenteredTextWithShadow(textRenderer,
+                    Text.literal("Подсветка работает отдельно и ничего не ломает"),
+                    width / 2, height / 2 + 94, 0xFFDDCCFF);
             super.render(context, mouseX, mouseY, delta);
         }
         @Override public boolean shouldPause() { return false; }
