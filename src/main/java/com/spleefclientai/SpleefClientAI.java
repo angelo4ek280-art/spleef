@@ -29,17 +29,13 @@ import org.lwjgl.glfw.GLFW;
 public class SpleefClientAI implements ClientModInitializer {
     private enum DigMode { HIGHLIGHT, HUD_ONLY }
 
-    private static KeyBinding menuKey, hudKey, aiKey, modeKey, snowballKey;
+    private static KeyBinding menuKey, hudKey, aiKey, modeKey;
     private static boolean hudEnabled = true;
     private static boolean aiEnabled = false;
-    private static boolean snowballsEnabled = true;
-    private static DigMode digMode = DigMode.AUTO_BREAK;
-    private static int throwCooldown = 0;
+    private static DigMode digMode = DigMode.HIGHLIGHT;
     private static int scanCooldown = 0;
     private static BlockPos miningTarget = null;
     private static String aiStatus = "Ожидание";
-    private static String targetName = "нет";
-    private static double targetDistance = -1;
 
     @Override
     public void onInitializeClient() {
@@ -47,7 +43,6 @@ public class SpleefClientAI implements ClientModInitializer {
         hudKey = key("key.spleefclientai.hud", GLFW.GLFW_KEY_H);
         aiKey = key("key.spleefclientai.ai", GLFW.GLFW_KEY_K);
         modeKey = key("key.spleefclientai.mode", GLFW.GLFW_KEY_M);
-        snowballKey = key("key.spleefclientai.snowballs", GLFW.GLFW_KEY_J);
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             while (menuKey.wasPressed()) if (client.currentScreen == null) client.setScreen(new MainScreen());
@@ -60,9 +55,7 @@ public class SpleefClientAI implements ClientModInitializer {
                 }
             }
             while (modeKey.wasPressed()) toggleMode();
-            while (snowballKey.wasPressed()) snowballsEnabled = !snowballsEnabled;
 
-            if (throwCooldown > 0) throwCooldown--;
             if (scanCooldown > 0) scanCooldown--;
             if (aiEnabled && client.player != null && client.world != null && client.interactionManager != null) {
                 runPracticeAi(client);
@@ -77,8 +70,8 @@ public class SpleefClientAI implements ClientModInitializer {
             MatrixStack matrices = context.matrixStack();
             if (matrices == null || context.consumers() == null) return;
             VertexConsumer lines = context.consumers().getBuffer(RenderLayer.getLines());
-            float r = digMode == DigMode.AUTO_BREAK ? 1.0f : 0.2f;
-            float g = digMode == DigMode.AUTO_BREAK ? 0.25f : 0.9f;
+            float r = digMode == DigMode.HIGHLIGHT ? 0.2f : 0.8f;
+            float g = digMode == DigMode.HIGHLIGHT ? 0.9f : 0.7f;
             WorldRenderer.drawBox(matrices, lines, new Box(miningTarget), r, g, 1.0f, 0.95f);
         });
     }
@@ -142,14 +135,12 @@ public class SpleefClientAI implements ClientModInitializer {
             int c = width / 2, top = height / 2 - 88;
             addDrawableChild(ButtonWidget.builder(Text.literal("AI Player: " + (aiEnabled ? "ON" : "OFF")),
                     b -> { aiEnabled = !aiEnabled; clearAndInit(); }).dimensions(c - 115, top, 230, 20).build());
-            addDrawableChild(ButtonWidget.builder(Text.literal("Режим: " + (digMode == DigMode.AUTO_BREAK ? "Авто-ломание" : "Подсветка")),
+            addDrawableChild(ButtonWidget.builder(Text.literal("Режим: " + (digMode == DigMode.HIGHLIGHT ? "Подсветка" : "Только HUD")),
                     b -> { toggleMode(); clearAndInit(); }).dimensions(c - 115, top + 25, 230, 20).build());
-            addDrawableChild(ButtonWidget.builder(Text.literal("Авто-снежки: " + (snowballsEnabled ? "ON" : "OFF")),
-                    b -> { snowballsEnabled = !snowballsEnabled; clearAndInit(); }).dimensions(c - 115, top + 50, 230, 20).build());
             addDrawableChild(ButtonWidget.builder(Text.literal("HUD: " + (hudEnabled ? "ON" : "OFF")),
-                    b -> { hudEnabled = !hudEnabled; clearAndInit(); }).dimensions(c - 115, top + 75, 230, 20).build());
+                    b -> { hudEnabled = !hudEnabled; clearAndInit(); }).dimensions(c - 115, top + 50, 230, 20).build());
             addDrawableChild(ButtonWidget.builder(Text.literal("Закрыть"),
-                    b -> close()).dimensions(c - 115, top + 105, 230, 20).build());
+                    b -> close()).dimensions(c - 115, top + 80, 230, 20).build());
         }
         @Override public void render(DrawContext context, int mouseX, int mouseY, float delta) {
             renderBackground(context, mouseX, mouseY, delta);
